@@ -16,7 +16,8 @@ async function askQuestion() {
 
     try {
 
-        const response = await fetch("/chat/", {
+        const apiBase = window.RAG_API_BASE_URL || "";
+        const response = await fetch(`${apiBase}/chat/`, {
             method: "POST",
 
             headers: {
@@ -34,7 +35,7 @@ async function askQuestion() {
 
         const data = await response.json();
 
-        answerBox.textContent = data.answer;
+        answerBox.textContent = data.answer || "The service returned an empty answer.";
 
     } catch (error) {
 
