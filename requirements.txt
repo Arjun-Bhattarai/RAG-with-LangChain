@@ -1,4 +1,6 @@
 # Core LangChain
+fastapi
+uvicorn[standard]
 langchain
 langchain-core
 langchain-community
