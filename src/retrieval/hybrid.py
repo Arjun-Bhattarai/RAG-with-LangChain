@@ -5,6 +5,7 @@ from langchain_core.documents import Document
 from src.retrieval.chroma import ChromaRetriever
 from src.retrieval.raptor import RaptorRetriever
 from src.retrieval.web import WebRetriever
+from src.utils.sources import label_documents
 
 
 class HybridRetriever:
@@ -26,10 +27,12 @@ class HybridRetriever:
         documents = self.local.retrieve(query)
         if self.use_raptor and self.raptor is not None:
             documents.extend(self.raptor.retrieve(query))
-        return documents
+        return label_documents(documents, "local")
 
     def retrieve_web(self, query: str) -> List[Document]:
-        return self.web.retrieve(query)
+        return label_documents(self.web.retrieve(query), "web")
 
     def retrieve(self, query: str) -> List[Document]:
-        return self.retrieve_local(query) + self.retrieve_web(query)
+        local = self.retrieve_local(query)
+        web = self.retrieve_web(query)
+        return local + web
