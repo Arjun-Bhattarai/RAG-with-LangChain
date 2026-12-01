@@ -87,4 +87,18 @@ class QueryProcessor:
         else:
             return []
 
-        return [line.strip() for line in lines if line.strip()]
+        normalized = []
+        for line in lines:
+            line = line.strip().lstrip("-*• ").strip()
+            heading = line.casefold()
+            if not line or heading.startswith((
+                "here are ",
+                "here are:",
+                "alternative queries:",
+                "possible queries:",
+                "generated queries:",
+                "queries:",
+            )):
+                continue
+            normalized.append(line)
+        return normalized
