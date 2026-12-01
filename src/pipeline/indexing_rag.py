@@ -3,6 +3,7 @@ from typing import Any, List, Optional, Union
 import numpy as np
 import tiktoken
 from langchain_community.vectorstores import Chroma
+from langchain_chroma import Chroma as PersistentChroma
 from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import TokenTextSplitter
@@ -58,6 +59,7 @@ def build_vectorstore(
     chunk_overlap: int = 50,
     collection_name: Optional[str] = None,
     batch_size: int = 32,
+    persist_directory: Optional[str] = None,
 ) -> Chroma:
     """Split documents and index them into Chroma in batches."""
 
@@ -74,11 +76,13 @@ def build_vectorstore(
     else:
         embeddings = embedding_model
 
-    vectorstore = Chroma(
+    vectorstore_class = PersistentChroma if persist_directory else Chroma
+    vectorstore = vectorstore_class(
         collection_name=(
             collection_name or "rag_collection"
         ),
         embedding_function=embeddings,
+        persist_directory=persist_directory,
     )
 
     for start in range(
