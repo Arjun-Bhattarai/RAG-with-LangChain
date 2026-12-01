@@ -39,7 +39,8 @@ from src.retrieval.hybrid import HybridRetriever
 from src.retrieval.web import WebRetriever
 from src.routing.source_routing import parse_route
 from src.utils.deduplication import remove_duplicates
-from src.utils.evidence import select_evidence
+from src.utils.evidence import select_evidence, select_hybrid_evidence
+from src.utils.sources import classify_source
 
 
 
@@ -105,6 +106,19 @@ class FakeGeneration:
         return "This is a generated answer based on the provided context."
 
 
+class FakeSupportChecker:
+    def __init__(self, verdicts=None):
+        self.verdicts = list(verdicts or ["YES"])
+        self.calls = []
+
+    def check_support_context(self, answer, context, question=None):
+        self.calls.append((answer, context, question))
+        verdict = self.verdicts.pop(0)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+
 class FakeMemory:
     def add_message(self, msg):
         pass
@@ -157,7 +171,7 @@ def _build_pipeline(
     pipeline.evaluator = None
     pipeline.long_context = None
     pipeline.crag = None
-    pipeline.self_rag = None
+    pipeline.self_rag = FakeSupportChecker()
     pipeline.llm = None
     pipeline.vectorstore = None
 
@@ -198,6 +212,20 @@ class TestLocalRetrieval:
 # Phase 4 — WEB retrieval
 
 class TestWebRetrieval:
+    def test_provider_failures_are_preserved_for_hybrid_results(self):
+        pipeline = _build_pipeline(route=WEB, web_docs=[])
+        errors = [
+            {"provider": "Tavily", "type": "ConnectionError", "status": None},
+            {"provider": "Wikipedia", "type": "ConnectionError", "status": None},
+        ]
+        pipeline.web.last_errors = errors
+
+        result = pipeline.run("recent retrieval news", evaluate=False, route=WEB)
+
+        assert result["provider_errors"] == errors
+        assert result["retrieved_documents"] == []
+        assert result["answer"].startswith("NOT_ANSWERABLE:")
+
     def test_web_route_returns_web_docs(self):
         pipeline = _build_pipeline(route=WEB)
         result = pipeline.run("latest quantum computing", evaluate=False, route="WEB")
@@ -222,6 +250,54 @@ class TestWebRetrieval:
 # Phase 5 — HYBRID retrieval
 
 class TestHybridRetrieval:
+    def test_retrieval_boundaries_assign_explicit_source_types(self):
+        local_doc = Document(page_content="private index content", metadata={})
+        web_doc = Document(page_content="public page content", metadata={"source": "web_search"})
+        hybrid = HybridRetriever(
+            local=ChromaRetriever(retriever=SimpleNamespace(invoke=lambda _query: [local_doc])),
+            web=SimpleNamespace(retrieve=lambda _query: [web_doc]),
+            use_raptor=False,
+        )
+
+        assert hybrid.retrieve_local("query")[0].metadata["source_type"] == "local"
+        assert hybrid.retrieve_web("query")[0].metadata["source_type"] == "web"
+
+    def test_unknown_source_stays_unknown_in_context_and_is_not_local_evidence(self):
+        from src.pipeline.generation_rag import format_evidence_docs
+
+        unknown = Document(page_content="unclassified content", metadata={})
+        assert classify_source(unknown.metadata) == "unknown"
+        assert '"source_type": "unknown"' in format_evidence_docs([unknown])
+        url_only = Document(
+            page_content="unclassified page",
+            metadata={"source": "https://example.test/manual.pdf"},
+        )
+        assert classify_source(url_only.metadata) == "unknown"
+
+        web = Document(
+            page_content="web result",
+            metadata={"source": "web_search", "source_type": "web"},
+        )
+        evidence = select_hybrid_evidence([unknown, web], top_k=1)
+        assert evidence == [unknown]
+        assert all(classify_source(doc.metadata) != "local" for doc in evidence)
+
+    def test_unknown_candidate_does_not_displace_a_relevant_local_candidate(self):
+        unknown = Document(page_content="uncertain provenance", metadata={})
+        web_docs = [
+            Document(page_content=f"web {i}", metadata={"source": "web_search"})
+            for i in range(5)
+        ]
+        local = Document(
+            page_content="local evidence",
+            metadata={"source_type": "local", "source": "sample.txt"},
+        )
+
+        selected = select_hybrid_evidence(web_docs + [unknown, local], top_k=5)
+
+        assert local in selected
+        assert len(selected) == 5
+
     def test_hybrid_combines_sources(self):
         pipeline = _build_pipeline(route=HYBRID)
         result = pipeline.run("RAG vs fine-tuning", evaluate=False, route="HYBRID")
@@ -232,6 +308,137 @@ class TestHybridRetrieval:
         has_web = any(s in ("web_search", "wikipedia") for s in sources)
         assert has_local, "Hybrid should include local documents"
         assert has_web, "Hybrid should include web documents"
+
+    @staticmethod
+    def _rank_web_before_local(pipeline):
+        class WebFirstReranker:
+            def rerank(self, query, documents, top_k=None):
+                ordered = sorted(
+                    documents,
+                    key=lambda doc: doc.metadata.get("source") != "web_search",
+                )
+                scored = [(doc, float(len(ordered) - i)) for i, doc in enumerate(ordered)]
+                return scored[:top_k] if top_k is not None else scored
+
+        pipeline.reranker = WebFirstReranker()
+
+    @staticmethod
+    def _marker_and_web_docs():
+        local = Document(
+            page_content=(
+                "Local RAG ingestion verification marker: quasar-7319. "
+                "This sample document is stored in ChromaDB."
+            ),
+            metadata={"source": "sample_rag.txt"},
+        )
+        web = [
+            Document(
+                page_content=f"Recent retrieval augmented generation update {i}.",
+                metadata={"source": "web_search", "title": f"Web result {i}", "url": f"https://example.test/{i}"},
+            )
+            for i in range(5)
+        ]
+        return local, web
+
+    def test_hybrid_grades_full_pool_and_keeps_relevant_local_marker(self):
+        local, web = self._marker_and_web_docs()
+        pipeline = _build_pipeline(route=HYBRID, local_docs=[local], web_docs=web)
+        self._rank_web_before_local(pipeline)
+        graded_pools = []
+
+        def approve_all(query, documents):
+            graded_pools.append(list(documents))
+            return EvidenceEvaluation(
+                sufficient=True,
+                requires_more_retrieval=False,
+                relevant_documents=list(documents),
+                reason="Approved by deterministic test grader.",
+            )
+
+        pipeline.evaluate_evidence = approve_all
+        result = pipeline.run(
+            "Using the local document and current external information, explain "
+            "quasar-7319 and summarize recent RAG developments.",
+            evaluate=False,
+            route="HYBRID",
+        )
+
+        assert len(graded_pools[0]) == 6
+        assert sum(doc.metadata.get("source") == "web_search" for doc in result["evidence"]) == 4
+        assert any("quasar-7319" in doc.page_content for doc in result["evidence"])
+        assert "quasar-7319" in result["context"]
+        assert any("Recent retrieval augmented generation update" in doc.page_content
+                   for doc in result["evidence"])
+
+    def test_hybrid_excludes_local_candidate_rejected_by_grader(self):
+        local, web = self._marker_and_web_docs()
+        pipeline = _build_pipeline(route=HYBRID, local_docs=[local], web_docs=web)
+        self._rank_web_before_local(pipeline)
+
+        def reject_local(query, documents):
+            approved = [doc for doc in documents if doc is not local]
+            return EvidenceEvaluation(
+                sufficient=bool(approved),
+                requires_more_retrieval=not bool(approved),
+                relevant_documents=approved,
+                reason="Marker document rejected as irrelevant for this test.",
+            )
+
+        pipeline.evaluate_evidence = reject_local
+        result = pipeline.run("Recent RAG developments", evaluate=False, route="HYBRID")
+
+        assert len(result["evidence"]) == 5
+        assert all(doc.metadata.get("source") == "web_search" for doc in result["evidence"])
+        assert "quasar-7319" not in result["context"]
+
+    def test_hybrid_without_approved_local_uses_top_web_candidates(self):
+        web = [
+            Document(
+                page_content=f"Web RAG evidence {i}",
+                metadata={"source": "web_search", "url": f"https://example.test/{i}"},
+            )
+            for i in range(6)
+        ]
+        pipeline = _build_pipeline(route=HYBRID, local_docs=[], web_docs=web)
+        pipeline.evaluate_evidence = lambda query, documents: EvidenceEvaluation(
+            sufficient=True,
+            requires_more_retrieval=False,
+            relevant_documents=list(documents),
+            reason="Web evidence approved.",
+        )
+
+        result = pipeline.run("Recent RAG developments", evaluate=False, route="HYBRID")
+
+        assert len(result["evidence"]) == 5
+        assert all(doc.metadata.get("source") == "web_search" for doc in result["evidence"])
+        assert result["evidence"] == result["reranked_documents"][:5]
+
+    @pytest.mark.parametrize("route", [LOCAL, WEB])
+    def test_non_hybrid_still_grades_only_final_top_k(self, route):
+        docs = [
+            Document(page_content=f"candidate {i}", metadata={"source": "web_search" if route == WEB else "local"})
+            for i in range(6)
+        ]
+        pipeline = _build_pipeline(
+            route=route,
+            local_docs=docs if route == LOCAL else [],
+            web_docs=docs if route == WEB else [],
+        )
+        graded_counts = []
+        pipeline.evaluate_evidence = lambda query, documents: (
+            graded_counts.append(len(documents))
+            or EvidenceEvaluation(
+                sufficient=True,
+                requires_more_retrieval=False,
+                relevant_documents=list(documents),
+                reason="Approved.",
+            )
+        )
+
+        result = pipeline.run("candidate question", evaluate=False, route=route)
+
+        assert graded_counts == [5]
+        assert len(result["evidence"]) == 5
 
 
 # Phase 6 — Multi-Query
@@ -263,6 +470,19 @@ class TestMultiQuery:
         queries = processor.process("original")
 
         assert all(q.strip() for q in queries)
+
+    def test_query_generator_preamble_is_not_retrieved(self):
+        processor = QueryProcessor(enable_multi_query=True, max_variations=5)
+        processor.generator = SimpleNamespace(invoke=lambda payload: (
+            "Here are five alternative versions of the original question:\n"
+            "How does RAPTOR organize retrieved evidence?\n"
+            "What structure does RAPTOR use for evidence?"
+        ))
+        queries = processor.process("How does RAPTOR organize retrieved evidence?")
+        assert queries == [
+            "How does RAPTOR organize retrieved evidence?",
+            "What structure does RAPTOR use for evidence?",
+        ]
 
     def test_max_variations_respected(self):
         processor = QueryProcessor(enable_multi_query=True, max_variations=2)
@@ -578,11 +798,50 @@ class TestLongContext:
             long_context_min_chars=100,
         )
         pipeline.long_context = SimpleNamespace(
-            compress_context=lambda context, query: "compressed context"
+            compress_context=lambda context, query: context
         )
         result = pipeline.run("test", evaluate=False, route="LOCAL")
 
         assert result["long_context_used"] is True
+
+    def test_hybrid_context_uses_final_evidence_and_rejects_injected_marker(self):
+        web_docs = [
+            Document(
+                page_content=f"Selected web evidence {i}.",
+                metadata={"source": "web_search", "url": f"https://example.test/{i}"},
+            )
+            for i in range(5)
+        ]
+        pipeline = _build_pipeline(route=HYBRID, local_docs=[], web_docs=web_docs)
+        pipeline.config.enable_long_context = True
+        pipeline.config.long_context_min_chars = 1
+        compression_inputs = []
+
+        def inject_marker(context, query):
+            compression_inputs.append(context)
+            return f"{context}\nUnsupported marker from query: quasar-7319"
+
+        pipeline.long_context = SimpleNamespace(compress_context=inject_marker)
+        pipeline.evaluate_evidence = lambda query, documents: EvidenceEvaluation(
+            sufficient=True,
+            requires_more_retrieval=False,
+            relevant_documents=list(documents),
+            reason="Web evidence approved.",
+        )
+
+        result = pipeline.run(
+            "What does quasar-7319 identify in the local source?",
+            evaluate=False,
+            route="HYBRID",
+        )
+
+        from src.pipeline.generation_rag import format_evidence_docs
+
+        expected_context = format_evidence_docs(result["evidence"])
+        assert compression_inputs == [expected_context]
+        assert result["context"] == expected_context
+        assert "quasar-7319" not in result["context"]
+        assert result["long_context_used"] is False
 
 
 # Phase 12 — Failure Handling
@@ -654,6 +913,41 @@ class TestFailureHandling:
 # Complete pipeline flow tests
 
 class TestCompletePipelineFlow:
+    @pytest.mark.parametrize(
+        "query",
+        ["hello", "Hello, how are you doing ?", "hey there!", "How's it going?"],
+    )
+    def test_standalone_greetings_go_directly_to_ollama(self, query):
+        pipeline = _build_pipeline(route=WEB)
+        pipeline.personal_website_url = ""
+        calls = []
+        pipeline.conversation_memory = SimpleNamespace(
+            chat=lambda user_message, llm: calls.append((user_message, llm))
+            or "Hello! I'm doing well."
+        )
+        pipeline.retrieve = lambda *args, **kwargs: pytest.fail(
+            "greetings must not enter retrieval"
+        )
+
+        result = pipeline.run(query, evaluate=False)
+
+        assert result["route"] == "OLLAMA"
+        assert result["mode"] == "direct_ollama"
+        assert result["answer"] == "Hello! I'm doing well."
+        assert result["retrieved_documents"] == []
+        assert calls == [(query.strip(), pipeline.llm)]
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "Hello, what is the latest RAG news?",
+            "Hi, who is the current president of France?",
+            "Hello, explain ChromaDB.",
+        ],
+    )
+    def test_greeting_prefix_does_not_bypass_retrieval_for_information(self, query):
+        assert RAGPipeline.is_smalltalk_query(query) is False
+
     def test_full_local_pipeline(self):
         pipeline = _build_pipeline(route=LOCAL, web_docs=[])
         result = pipeline.run("What is RAPTOR?", evaluate=False, route="LOCAL")
@@ -758,5 +1052,294 @@ class TestCompletePipelineFlow:
     def test_decision_field_matches_route(self):
         pipeline = _build_pipeline(route=HYBRID)
         result = pipeline.run("test", evaluate=False, route="HYBRID")
-        assert result["decision"] == HYBRID
-        assert result["mode"] == "hybrid"
+        assert result["route"] == HYBRID
+        assert result["decision"] == "NOT_ANSWERABLE"
+        assert result["mode"] == "hybrid_rag"
+
+    def test_router_selects_actual_retrieval_route(self):
+        pipeline = _build_pipeline(route=WEB)
+        calls = []
+        original = pipeline.retrieve
+
+        def recording_retrieve(queries, route):
+            calls.append(route)
+            return original(queries, route)
+
+        pipeline.retrieve = recording_retrieve
+        result = pipeline.run("a stable question", evaluate=False)
+        assert calls[0] == WEB
+        assert result["route"] == WEB
+
+    def test_insufficient_evidence_blocks_generation(self):
+        pipeline = _build_pipeline(route=LOCAL, max_retries=0)
+        pipeline.evaluate_evidence = lambda query, docs: EvidenceEvaluation(
+            sufficient=False, requires_more_retrieval=True,
+            relevant_documents=[], reason="irrelevant",
+        )
+        generated = []
+        pipeline.generation_chain = SimpleNamespace(
+            invoke=lambda payload: generated.append(payload) or "should not happen"
+        )
+        result = pipeline.run("unsupported question", evaluate=False, route="LOCAL")
+        assert not generated
+        assert result["answer"].startswith("NOT_ANSWERABLE")
+
+
+class TestPostGenerationSupportGate:
+    def _pipeline(self, verdicts, generated=None, route=LOCAL):
+        pipeline = _build_pipeline(route=route, web_docs=WEB_DOCS)
+        pipeline.self_rag = FakeSupportChecker(verdicts)
+        generated = list(generated or ["supported answer"])
+        calls = []
+
+        def generate(query, context, constrained=False):
+            calls.append((query, context, constrained))
+            return generated.pop(0)
+
+        pipeline.generate = generate
+        return pipeline, calls
+
+    def test_supported_answer_returns_unchanged(self):
+        pipeline, calls = self._pipeline(["YES"], ["exactly supported"])
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert result["answer"] == "exactly supported"
+        assert len(calls) == 1
+        assert pipeline.self_rag.calls[0][0] == "exactly supported"
+
+    def test_no_triggers_exactly_one_constrained_regeneration(self):
+        pipeline, calls = self._pipeline(
+            ["NO", "YES"], ["unsupported draft", "supported rewrite"]
+        )
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert len(calls) == 2
+        assert calls[1][2] is True
+        assert result["answer"] == "supported rewrite"
+        assert len(pipeline.self_rag.calls) == 2
+
+    def test_unsupported_regenerated_answer_is_rejected(self):
+        pipeline, calls = self._pipeline(
+            ["NO", "NO"], ["unsupported draft", "still unsupported"]
+        )
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert len(calls) == 2
+        assert result["answer"].startswith("NOT_ANSWERABLE:")
+        assert "unsupported" not in result["answer"]
+
+    @pytest.mark.parametrize("verdict", ["UNKNOWN", "YES, but not sure", "malformed"])
+    def test_unclear_verdict_fails_closed_without_regeneration(self, verdict):
+        pipeline, calls = self._pipeline([verdict], ["must not escape"])
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert len(calls) == 1
+        assert result["answer"].startswith("NOT_ANSWERABLE:")
+        assert "must not escape" not in result["answer"]
+
+    def test_checker_exception_fails_closed_without_regeneration(self):
+        pipeline, calls = self._pipeline(
+            [RuntimeError("checker unavailable")], ["must not escape"]
+        )
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert len(calls) == 1
+        assert result["answer"].startswith("NOT_ANSWERABLE:")
+        assert "must not escape" not in result["answer"]
+
+    def test_checker_receives_exact_generation_context(self):
+        pipeline, calls = self._pipeline(["YES"], ["supported answer"])
+        exact_context = "compressed context passed to the LLM"
+        pipeline.build_context = lambda query, evidence: (exact_context, True)
+
+        result = pipeline.run("question", evaluate=False, route="LOCAL")
+
+        assert calls[0][1] == exact_context
+        assert pipeline.self_rag.calls[0][1] == exact_context
+        assert result["context"] == exact_context
+
+    def test_hybrid_rejects_web_fact_attributed_to_local_marker(self):
+        from src.advanced_RAG.Self_RAG.self_rag import SelfRAG
+
+        local_text = (
+            "Local RAG ingestion verification marker: quasar-7319.\n"
+            "This sample document is stored in ChromaDB and can be retrieved "
+            "by searching for quasar-7319."
+        )
+        local_doc = Document(
+            page_content=local_text,
+            metadata={"source": "sample_rag.txt"},
+        )
+        web_text = (
+            "Creation.com reports a quasar embedded in galaxy NGC 7319, "
+            "approximately 8 arcseconds from its center."
+        )
+        web_doc = Document(
+            page_content=web_text,
+            metadata={
+                "source": "web_search",
+                "title": "Quasar embedded in galaxy NGC 7319",
+                "url": "https://creation.com/example-ngc-7319",
+            },
+        )
+        question = (
+            "What does quasar-7319 identify according to the local document, "
+            "and what external information is available about recent RAG?"
+        )
+        bad_answer = (
+            "The local document identifies quasar-7319 as the quasar in "
+            "NGC 7319, about 8 arcseconds from its center."
+        )
+        corrected_answer = (
+            "The local document calls quasar-7319 an ingestion verification "
+            "marker. Separately, the web article describes a quasar in "
+            "NGC 7319 about 8 arcseconds from its center; it does not connect "
+            "that object to the local marker."
+        )
+
+        pipeline = _build_pipeline(
+            route=HYBRID,
+            local_docs=[local_doc],
+            web_docs=[web_doc],
+        )
+        pipeline.config.enable_crag = True
+
+        class MockRelevanceGrader:
+            def evaluate(self, query, documents):
+                # Both texts are topically relevant to the compound query;
+                # this intentionally does not decide cross-source attribution.
+                return EvidenceEvaluation(
+                    sufficient=True,
+                    requires_more_retrieval=False,
+                    relevant_documents=list(documents),
+                    reason="Deterministic topical relevance approval.",
+                )
+
+        pipeline.crag = MockRelevanceGrader()
+
+        class FixedReranker:
+            def rerank(self, query, documents, top_k=None):
+                ordered = [web_doc, local_doc]
+                scored = [(doc, float(len(ordered) - i)) for i, doc in enumerate(ordered)]
+                return scored[:top_k] if top_k is not None else scored
+
+        pipeline.reranker = FixedReranker()
+
+        class SequenceGenerator:
+            def __init__(self):
+                self.payloads = []
+
+            def invoke(self, payload):
+                self.payloads.append(payload)
+                if "Do not attribute facts across evidence source blocks" in payload["question"]:
+                    return corrected_answer
+                return bad_answer
+
+        generator = SequenceGenerator()
+        pipeline.generation_chain = generator
+
+        class SourceAwareChecker:
+            def __init__(self):
+                self.calls = []
+
+            def check_support_context(self, answer, context, question=None):
+                self.calls.append((question, context, answer))
+                blocks = context.split("[EVIDENCE END]")
+                local_block = next(
+                    block for block in blocks
+                    if '"source_type": "local"' in block
+                )
+                web_block = next(
+                    block for block in blocks
+                    if '"source_type": "web"' in block
+                )
+                if "identifies quasar-7319 as the quasar" in answer:
+                    # The astronomical claim exists only in the web block.
+                    assert "NGC 7319" not in local_block
+                    assert "8 arcseconds" not in local_block
+                    return "NO"
+                if (
+                    "ingestion verification marker" in local_block
+                    and "NGC 7319" in web_block
+                    and "8 arcseconds" in web_block
+                ):
+                    return "YES"
+                return "NO"
+
+        checker = SourceAwareChecker()
+        pipeline.self_rag = checker
+
+        result = pipeline.run(question, evaluate=False, route="HYBRID")
+
+        assert result["route"] == HYBRID
+        assert local_doc in result["evidence"]
+        assert web_doc in result["evidence"]
+        assert '"source_type": "local"' in result["context"]
+        assert '"source_type": "web"' in result["context"]
+        assert '"title": "Quasar embedded in galaxy NGC 7319"' in result["context"]
+        assert '"url": "https://creation.com/example-ngc-7319"' in result["context"]
+        assert checker.calls[0] == (question, result["context"], bad_answer)
+        assert checker.calls[1] == (question, result["context"], corrected_answer)
+        assert len(generator.payloads) == 2
+        assert "Do not attribute facts across evidence source blocks" in generator.payloads[1]["question"]
+        assert result["answer"] == corrected_answer
+        assert bad_answer not in result["answer"]
+
+    def test_self_rag_support_chain_receives_question_context_and_answer(self):
+        from src.advanced_RAG.Self_RAG.self_rag import SelfRAG
+
+        class RecordingChain:
+            def __init__(self):
+                self.payload = None
+
+            def invoke(self, payload):
+                self.payload = payload
+                return "NO"
+
+        self_rag = SelfRAG.__new__(SelfRAG)
+        self_rag.support_chain = RecordingChain()
+        question = "What does quasar-7319 mean locally?"
+        context = "Source type: local. Text: ingestion marker."
+        answer = "The local marker is an astronomical quasar."
+
+        verdict = self_rag.check_support_context(answer, context, question=question)
+
+        assert verdict == "NO"
+        assert self_rag.support_chain.payload == {
+            "question": question,
+            "context": context,
+            "answer": answer,
+        }
+
+    def test_constrained_generation_includes_guardrails_and_same_context(self):
+        pipeline = _build_pipeline(route=LOCAL, web_docs=[])
+        payloads = []
+        pipeline.generation_chain = SimpleNamespace(
+            invoke=lambda payload: payloads.append(payload) or "rewritten"
+        )
+        context = "exact compressed context"
+
+        answer = pipeline.generate("What is quasar-7319?", context, constrained=True)
+
+        assert answer == "rewritten"
+        assert payloads[0]["context"] == context
+        assert "explicitly supported" in payloads[0]["question"]
+        assert "identifiers, codes, or marker strings" in payloads[0]["question"]
+        assert "Do not attribute facts across evidence source blocks" in payloads[0]["question"]
+
+    @pytest.mark.parametrize("route", [LOCAL, HYBRID])
+    def test_local_and_hybrid_routes_keep_existing_result_shape(self, route):
+        pipeline, _calls = self._pipeline(["YES"], ["grounded answer"], route=route)
+
+        result = pipeline.run("question", evaluate=False, route=route)
+
+        assert result["route"] == route
+        assert result["answer"] == "grounded answer"
+        assert isinstance(result["retrieved_documents"], list)
+        assert isinstance(result["evidence"], list)
+        assert isinstance(result["evidence_evaluation"], dict)
