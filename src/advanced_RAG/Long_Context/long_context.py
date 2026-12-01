@@ -27,11 +27,13 @@ class LongContext:
         self,
         model="llama3:latest",
         temperature=0,
+        base_url="http://127.0.0.1:11434",
     ):
         # Local Ollama LLM load garne
         self.llm = ChatOllama(
             model=model,
             temperature=temperature,
+            base_url=base_url,
         )
 
     def build_context(self, documents):
@@ -73,6 +75,8 @@ Rules:
 - Do not add outside knowledge.
 - Do not answer the question.
 - Preserve important details.
+- Preserve every `[EVIDENCE SOURCE METADATA]` line and `[EVIDENCE BEGIN]` / `[EVIDENCE END]` boundary exactly.
+- Keep facts inside their original evidence block; do not merge claims across sources.
 - Remove irrelevant information.
 - Keep the compressed context factual and concise.
 
