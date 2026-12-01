@@ -9,6 +9,7 @@ advanced_indexing/colbert-index/
 chroma/
 chroma_db/
 chroma_langchain_db/
+chroma_ingest_demo/
 *.faiss
 *.index
 *.pkl
