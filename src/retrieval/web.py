@@ -20,6 +20,7 @@ class WebRetriever:
         self.web_search = web_search
         self.wikipedia_top_k = wikipedia_top_k
         self.web_top_k = web_top_k
+        self.last_errors = []
 
         if self.wikipedia is None:
             try:
@@ -37,17 +38,27 @@ class WebRetriever:
 
     def retrieve(self, query: str) -> List[Document]:
         documents: List[Document] = []
+        self.last_errors = []
 
         if self.web_search is not None:
             try:
                 documents.extend(self.web_search.retrieve(query) or [])
+                error = getattr(self.web_search, "last_error", None)
+                if error:
+                    self.last_errors.append({"provider": "Tavily", **error})
             except Exception as exc:
-                print(f"Tavily retrieval failed: {exc}")
+                self.last_errors.append({"provider": "Tavily", "type": type(exc).__name__, "status": None})
+                print(f"Tavily retrieval failed: {type(exc).__name__}")
 
         if self.wikipedia is not None:
             try:
                 documents.extend(self.wikipedia.retrieve(query) or [])
+                self.last_errors.extend(
+                    {"provider": "Wikipedia", **error}
+                    for error in getattr(self.wikipedia, "last_errors", [])
+                )
             except Exception as exc:
-                print(f"Wikipedia retrieval failed: {exc}")
+                self.last_errors.append({"provider": "Wikipedia", "type": type(exc).__name__, "status": None})
+                print(f"Wikipedia retrieval failed: {type(exc).__name__}")
 
         return documents
