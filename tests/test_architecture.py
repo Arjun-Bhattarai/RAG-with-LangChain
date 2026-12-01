@@ -254,6 +254,9 @@ def test_pipeline_with_mocks():
     pipeline.conversation_memory = SimpleNamespace(add_message=lambda msg: None)
     pipeline.evaluator = None
     pipeline.long_context = None
+    pipeline.self_rag = SimpleNamespace(
+        check_support_context=lambda answer, context, question="": "YES"
+    )
 
     result = pipeline.run("What is RAPTOR?", evaluate=False, route="LOCAL")
     assert result["route"] == LOCAL
