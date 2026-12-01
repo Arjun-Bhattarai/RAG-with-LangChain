@@ -26,6 +26,7 @@ class WikipediaSource:
             ),
             "Accept": "application/json",
         }
+        self.last_errors = []
 
     def search_titles(self, query: str) -> List[str]:
         """Search Wikipedia and return relevant article titles."""
@@ -45,21 +46,23 @@ class WikipediaSource:
                 timeout=15,
             )
         except requests.RequestException as exc:
-            print(f"Wikipedia search failed: {exc}")
+            self.last_errors.append({
+                "type": type(exc).__name__,
+                "status": getattr(getattr(exc, "response", None), "status_code", None),
+            })
+            print(f"Wikipedia search failed: {type(exc).__name__}")
             return []
 
         if not response.ok:
-            print(
-                f"Wikipedia search failed "
-                f"({response.status_code}): "
-                f"{response.text[:300]}"
-            )
+            self.last_errors.append({"type": "HTTPError", "status": response.status_code})
+            print(f"Wikipedia search failed: HTTP {response.status_code}")
             return []
 
         try:
             data = response.json()
         except ValueError as exc:
-            print(f"Wikipedia search returned invalid JSON: {exc}")
+            self.last_errors.append({"type": type(exc).__name__, "status": None})
+            print(f"Wikipedia search returned invalid JSON: {type(exc).__name__}")
             return []
 
         pages = data.get("pages", [])
@@ -116,6 +119,7 @@ class WikipediaSource:
     def retrieve(self, query: str) -> List[Document]:
         """Search Wikipedia and retrieve matching articles."""
 
+        self.last_errors = []
         titles = self.search_titles(query)
 
         documents: List[Document] = []
@@ -128,8 +132,10 @@ class WikipediaSource:
                     documents.append(document)
 
             except requests.RequestException as exc:
-                print(
-                    f"Failed to retrieve '{title}': {exc}"
-                )
+                self.last_errors.append({
+                    "type": type(exc).__name__,
+                    "status": getattr(getattr(exc, "response", None), "status_code", None),
+                })
+                print(f"Wikipedia article retrieval failed: {type(exc).__name__}")
 
         return documents
