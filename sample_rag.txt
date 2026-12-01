@@ -1,0 +1,2 @@
+﻿Local RAG ingestion verification marker: quasar-7319.
+This sample document is stored in ChromaDB and can be retrieved by searching for quasar-7319.
