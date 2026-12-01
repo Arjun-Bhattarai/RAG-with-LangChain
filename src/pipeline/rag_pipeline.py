@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import re
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -54,7 +55,7 @@ from src.memory.memory import ConversationMemory
 from src.pipeline.generation_rag import (
     DEFAULT_GENERATION_PROMPT,
     create_answer_chain,
-    format_docs,
+    format_evidence_docs,
 )
 
 from src.pipeline.indexing_rag import build_vectorstore
@@ -62,6 +63,12 @@ from src.pipeline.indexing_rag import build_vectorstore
 from src.pipeline.retrieval_rag import create_retriever
 
 from src.query_translation.query_processor import QueryProcessor
+from src.query_translation.rag_fusion import create_rag_fusion_generator, reciprocal_rank_fusion
+from src.query_translation.step_back import create_step_back_generator
+from src.query_translation.hyde import create_hyde_generator
+from src.query_translation.decomposition import create_sub_question_generator
+from src.query_structuring.query_structuring import create_query_analyzer
+from src.advanced_indexing.colbert import ColBERTIndexer
 
 from src.Reranking.freshness import rerank_with_freshness
 from src.Reranking.reranking import CrossEncoderReranker
@@ -77,7 +84,10 @@ from src.utils.deduplication import remove_duplicates
 from src.utils.evidence import select_evidence
 
 
-# PERSONAL QUERY PROMPT
+# 
+# PERSONAL QUERY GENERATION PROMPT
+# (module-level so it isn't rebuilt on every call)
+# 
 
 PERSONAL_PROMPT = ChatPromptTemplate.from_template(
     """
@@ -270,12 +280,38 @@ Decision:
         # SELF-RAG
 
         self.self_rag = None
+        if self.config.enable_self_rag:
+            try:
+                self.self_rag = SelfRAG(llm=self.llm, retriever=self.chroma)
+            except Exception as exc:
+                print(f"Self-RAG initialization failed: {exc}")
+        self._self_rag_retriever = self.chroma.retriever
+        self._transform_chains: Dict[str, Any] = {}
+        for name, enabled, factory in (
+            ("fusion", self.config.enable_rag_fusion, create_rag_fusion_generator),
+            ("step_back", self.config.enable_step_back, create_step_back_generator),
+            ("hyde", self.config.enable_hyde, create_hyde_generator),
+            ("decomposition", self.config.enable_decomposition, create_sub_question_generator),
+        ):
+            if enabled:
+                try:
+                    self._transform_chains[name] = factory(llm=self.llm)
+                except Exception as exc:
+                    print(f"{name} query transformation unavailable: {exc}")
+        self.query_analyzer = None
+        if self.config.enable_query_structuring:
+            try:
+                self.query_analyzer = create_query_analyzer(llm=self.llm)
+            except Exception as exc:
+                print(f"Query structuring unavailable: {exc}")
+        self.colbert_indexer = ColBERTIndexer() if self.config.enable_colbert else None
 
         # LONG CONTEXT
 
         self.long_context = (
             LongContext(
-                model=self.config.ollama_model
+                model=self.config.ollama_model,
+                base_url=self.config.ollama_base_url,
             )
             if self.config.enable_long_context
             else None
@@ -320,10 +356,19 @@ Decision:
             )
 
         else:
-
-            print(
-                "Local ChromaDB retriever is currently empty."
-            )
+            try:
+                if self.config.use_persistent_chroma and Path(self.config.chroma_persist_directory).exists():
+                    from langchain_chroma import Chroma
+                    store = Chroma(collection_name=self.config.chroma_collection_name,
+                                   embedding_function=self.embeddings,
+                                   persist_directory=self.config.chroma_persist_directory)
+                    self.vectorstore = store
+                    self.chroma.set_retriever(create_retriever(store, k=self.config.retrieval_k))
+                    print("Persistent ChromaDB retriever loaded.")
+                    return
+            except Exception as exc:
+                print(f"Persistent ChromaDB load failed: {exc}")
+            print("Local ChromaDB retriever is currently empty.")
 
     # ========================================================
     # BUILD INDEX
@@ -346,6 +391,8 @@ Decision:
             chunk_size=self.config.chunk_size,
             chunk_overlap=self.config.chunk_overlap,
             batch_size=self.config.index_batch_size,
+            persist_directory=self.config.chroma_persist_directory if self.config.use_persistent_chroma else None,
+            collection_name=self.config.chroma_collection_name,
         )
 
         retriever = create_retriever(
@@ -505,7 +552,7 @@ Decision:
             for keyword in personal_keywords
         )
 
-    # ========================================================
+    # 
     # PERSONAL WEBSITE RETRIEVAL
     # ========================================================
 
@@ -841,33 +888,28 @@ Decision:
     ) -> List[Document]:
 
         documents: List[Document] = []
+        result_lists: List[List[Document]] = []
+        self._last_provider_errors = []
 
         for query in queries:
 
             try:
 
                 if route == LOCAL:
-
-                    documents.extend(
-                        self.hybrid.retrieve_local(
-                            query
-                        )
-                    )
+                    found = self.hybrid.retrieve_local(query)
 
                 elif route == WEB:
-
-                    documents.extend(
-                        self.hybrid.retrieve_web(
-                            query
-                        )
-                    )
+                    found = self.hybrid.retrieve_web(query)
 
                 else:
-
-                    documents.extend(
-                        self.hybrid.retrieve(
-                            query
-                        )
+                    found = self.hybrid.retrieve(query)
+                found = list(found or [])
+                result_lists.append(found)
+                documents.extend(found)
+                if route in (WEB, HYBRID):
+                    self._last_provider_errors.extend(
+                        dict(error)
+                        for error in getattr(self.web, "last_errors", [])
                     )
 
             except Exception as exc:
@@ -876,9 +918,21 @@ Decision:
                     f"Retrieval failed for '{query}': {exc}"
                 )
 
+        if getattr(self.config, "enable_rag_fusion", False) and len(result_lists) > 1:
+            documents = [doc for doc, _score in reciprocal_rank_fusion(result_lists)]
+
+        colbert = getattr(self, "colbert_indexer", None)
+        if colbert is not None and route in (LOCAL, HYBRID):
+            try:
+                for result in colbert.retrieve(queries[0] if queries else "", k=self.config.retrieval_k):
+                    index = result.get("doc_id") or result.get("document_id") or result.get("id")
+                    if index is not None and str(index).isdigit():
+                        documents.append(Document(page_content=colbert.chunks[int(index)], metadata={"source": "colbert", "score": result.get("score")}))
+            except (ValueError, RuntimeError) as exc:
+                print(f"ColBERT retrieval unavailable: {exc}")
         return documents
 
-    # ========================================================
+    # 
     # WEB FALLBACK
     # ========================================================
 
@@ -990,6 +1044,12 @@ Decision:
                 print(
                     f"CRAG evaluation failed: {exc}"
                 )
+                evaluation = EvidenceEvaluation(
+                    sufficient=False,
+                    requires_more_retrieval=True,
+                    relevant_documents=[],
+                    reason="CRAG grading failed; evidence cannot be approved.",
+                )
 
         # SELF-RAG
 
@@ -997,7 +1057,7 @@ Decision:
 
             try:
 
-                retriever = self.chroma.retriever
+                retriever = getattr(self.chroma, "retriever", None)
 
                 if retriever is None:
 
@@ -1012,10 +1072,9 @@ Decision:
 
                     retriever = _StaticRetriever()
 
-                self.self_rag = SelfRAG(
-                    llm=self.llm,
-                    retriever=retriever,
-                )
+                if self.self_rag is None or getattr(self, "_self_rag_retriever", None) is not retriever:
+                    self.self_rag = SelfRAG(llm=self.llm, retriever=retriever)
+                    self._self_rag_retriever = retriever
 
                 self_eval = (
                     self.self_rag.evaluate_evidence(
@@ -1065,7 +1124,7 @@ Decision:
         evidence: List[Document],
     ) -> tuple[str, bool]:
 
-        context = format_docs(
+        context = format_evidence_docs(
             evidence
         )
 
@@ -1081,14 +1140,44 @@ Decision:
 
             try:
 
-                context = (
-                    self.long_context.compress_context(
-                        context=context,
-                        query=query,
-                    )
+                compressed_context = self.long_context.compress_context(
+                    context=context,
+                    query=query,
                 )
-
-                used_long_context = True
+                source_identifiers = _identifier_tokens(context)
+                compressed_identifiers = _identifier_tokens(compressed_context)
+                query_identifiers = _identifier_tokens(query)
+                source_metadata_lines = [
+                    line for line in context.splitlines()
+                    if line.startswith("[EVIDENCE SOURCE METADATA] ")
+                ]
+                compressed_metadata_lines = [
+                    line for line in compressed_context.splitlines()
+                    if line.startswith("[EVIDENCE SOURCE METADATA] ")
+                ]
+                introduced_identifiers = compressed_identifiers - source_identifiers
+                omitted_query_identifiers = (
+                    source_identifiers & query_identifiers
+                ) - compressed_identifiers
+                source_blocks_preserved = (
+                    source_metadata_lines == compressed_metadata_lines
+                    and context.count("[EVIDENCE BEGIN]")
+                    == compressed_context.count("[EVIDENCE BEGIN]")
+                    and context.count("[EVIDENCE END]")
+                    == compressed_context.count("[EVIDENCE END]")
+                )
+                if (
+                    introduced_identifiers
+                    or omitted_query_identifiers
+                    or not source_blocks_preserved
+                ):
+                    print(
+                        "Long-context compression changed evidence provenance or identifiers; "
+                        "using the uncompressed evidence context."
+                    )
+                else:
+                    context = compressed_context
+                    used_long_context = True
 
             except Exception as exc:
 
@@ -1109,6 +1198,7 @@ Decision:
         self,
         query: str,
         context: str,
+        constrained: bool = False,
     ) -> str:
 
         if not context or not str(context).strip():
@@ -1119,6 +1209,15 @@ Decision:
             )
 
         try:
+
+            if constrained:
+                query = (
+                    f"{query}\n\n"
+                    "Answer using only information explicitly supported by the supplied context. "
+                    "Do not infer or explain the meaning of identifiers, codes, or marker strings. "
+                    "Do not attribute facts across evidence source blocks. "
+                    "If the context does not support an answer, say so."
+                )
 
             return self.generation_chain.invoke(
                 {
@@ -1138,7 +1237,7 @@ Decision:
                 "because the language model failed."
             )
 
-    # ========================================================
+    # 
     # MEMORY
     # ========================================================
 
@@ -1245,6 +1344,11 @@ Decision:
                 query
             )
 
+        # Greetings are conversational input, not evidence-seeking questions.
+        # Send only clear standalone small talk directly to Ollama; factual and
+        # time-sensitive queries continue through the normal RAG routing path.
+        smalltalk_query = self.is_smalltalk_query(query)
+
         print(
             "Not a personal query."
         )
@@ -1286,26 +1390,24 @@ Decision:
 
         else:
 
-            answerability = (
-                self.check_answerability(
-                    query
-                )
+        answerability = (
+            self.check_answerability(
+                query
             )
+        )
 
             print(
                 f"Ollama decision: {answerability}"
             )
 
-        # STEP 3 — DIRECT OLLAMA + MEMORY
-
-        if answerability == "ANSWERABLE":
+        # STEP 2 — DIRECT OLLAMA
 
             print(
                 "\nAnswered directly by Ollama."
             )
 
             print(
-                "Conversation memory enabled."
+                "Answered directly by Ollama."
             )
 
             try:
@@ -1380,7 +1482,7 @@ Decision:
             )
         )
 
-        # STEP 6 — LOCAL FIRST
+        # STEP 5 — LOCAL FIRST
 
         selected_route = LOCAL
 
@@ -1391,6 +1493,8 @@ Decision:
         if selected_route not in VALID_ROUTES:
 
             selected_route = LOCAL
+
+        # Force local retrieval first.
 
         local_documents = self.retrieve(
             queries,
@@ -1406,35 +1510,22 @@ Decision:
             f"{len(local_documents)}"
         )
 
-        # STEP 7 — RERANK LOCAL
+        # STEP 6 — RERANK LOCAL DOCUMENTS
 
         documents = local_documents
 
         if documents:
-
             try:
-
                 ranked = rerank_with_freshness(
-                    query=query,
-                    documents=documents,
-                    reranker=self.reranker,
+                    query=query, documents=documents, reranker=self.reranker,
                     relevance_weight=self.config.relevance_weight,
                     freshness_weight=self.config.freshness_weight,
                     top_k=self.config.rerank_top_k,
                 )
-
             except Exception as exc:
-
-                print(
-                    f"Local reranker failed: {exc}"
-                )
-
-                ranked = documents[
-                    :self.config.rerank_top_k
-                ]
-
+                print(f"Reranking failed; preserving retrieval order: {exc}")
+                ranked = documents[:self.config.rerank_top_k]
         else:
-
             ranked = []
 
         evidence = select_evidence(
@@ -1442,7 +1533,7 @@ Decision:
             top_k=self.config.final_top_k,
         )
 
-        # STEP 8 — EVIDENCE CHECK
+        # STEP 7 — CHECK LOCAL EVIDENCE
 
         evaluation = self.evaluate_evidence(
             query,
@@ -1459,72 +1550,11 @@ Decision:
             evaluation.requires_more_retrieval,
         )
 
-        # STEP 9 — WEB FALLBACK
+        # STEP 8 — WEB FALLBACK
 
         used_web = False
 
-        # Current queries ALWAYS use web retrieval.
-        # Stable queries only use web when local evidence
-        # is insufficient.
-
-        if current_query:
-
-            print(
-                "\nCurrent query → external web retrieval."
-            )
-
-            web_documents = (
-                self.retrieve_web_fallback(
-                    query,
-                    queries,
-                )
-            )
-
-            web_documents = remove_duplicates(
-                web_documents
-            )
-
-            if web_documents:
-
-                used_web = True
-
-            documents = remove_duplicates(
-                local_documents
-                + web_documents
-            )
-
-            try:
-
-                ranked = rerank_with_freshness(
-                    query=query,
-                    documents=documents,
-                    reranker=self.reranker,
-                    relevance_weight=self.config.relevance_weight,
-                    freshness_weight=self.config.freshness_weight,
-                    top_k=self.config.rerank_top_k,
-                )
-
-            except Exception as exc:
-
-                print(
-                    f"Combined reranker failed: {exc}"
-                )
-
-                ranked = documents[
-                    :self.config.rerank_top_k
-                ]
-
-            evidence = select_evidence(
-                ranked,
-                top_k=self.config.final_top_k,
-            )
-
-            evaluation = self.evaluate_evidence(
-                query,
-                evidence,
-            )
-
-        elif evaluation.requires_more_retrieval:
+        if evaluation.requires_more_retrieval:
 
             print(
                 "\nLocal RAG was insufficient."
@@ -1554,10 +1584,14 @@ Decision:
 
                 used_web = True
 
+            # COMBINE LOCAL + WEB
+
             documents = remove_duplicates(
                 local_documents
                 + web_documents
             )
+
+            # RERANK COMBINED RESULTS
 
             try:
 
@@ -1590,7 +1624,7 @@ Decision:
                 evidence,
             )
 
-        # STEP 10 — FINAL EVIDENCE
+        # STEP 9 — FINAL EVIDENCE
 
         if evaluation.relevant_documents:
 
@@ -1599,7 +1633,7 @@ Decision:
                 top_k=self.config.final_top_k,
             )
 
-        # STEP 11 — BUILD CONTEXT
+        # STEP 10 — BUILD CONTEXT
 
         context, long_context_used = (
             self.build_context(
@@ -1608,14 +1642,14 @@ Decision:
             )
         )
 
-        # STEP 12 — GENERATE FINAL ANSWER
+        # STEP 11 — GENERATE
 
         answer = self.generate(
             query,
             context,
         )
 
-        # STEP 13 — MEMORY
+        # STEP 12 — MEMORY
 
         self.store_memory(
             query,
@@ -1646,16 +1680,12 @@ Decision:
 
             "query": query,
 
-            "route": (
-                "HYBRID"
-                if used_web
-                else "LOCAL"
-            ),
+            "route": actual_route,
 
             "decision": answerability,
 
             "mode": (
-                "web_rag"
+                "web_fallback_rag"
                 if used_web
                 else "local_rag"
             ),
@@ -1664,13 +1694,16 @@ Decision:
 
             "answer": answer,
 
+            # Always expose your website to the API/frontend.
             "website": self.personal_website_url,
 
-            "website_url": self.personal_website_url,
+            "website_url": getattr(self, "personal_website_url", ""),
 
             "context": context,
 
             "retrieved_documents": documents,
+
+            "provider_errors": provider_errors,
 
             "reranked_documents": ranked,
 
@@ -1683,10 +1716,7 @@ Decision:
             "long_context_used":
                 long_context_used,
 
-            "raptor_used": (
-                self.raptor.is_ready()
-                and not used_web
-            ),
+            "raptor_used": bool(getattr(self, "raptor", None) and self.raptor.is_ready() and selected_route in (LOCAL, HYBRID)),
 
             "evaluation": metrics,
         }
