@@ -83,8 +83,15 @@ Give a concise and accurate answer.
 support_prompt = ChatPromptTemplate.from_template("""
 You are a Self-RAG critic.
 
-Determine whether the answer is fully supported by
-the provided context.
+Check every factual claim in the answer against the provided context and question.
+Treat each source-labeled evidence block separately. A claim attributed to a
+source is supported only when that source's block supports it. Do not combine
+facts from different blocks to infer that two entities, identifiers, or events
+are the same or are related. If any factual claim or source attribution is not
+directly supported, respond NO.
+
+Question:
+{question}
 
 Context:
 {context}
@@ -308,7 +315,7 @@ class SelfRAG:
     # ANSWER SUPPORT CHECK
 
 
-    def check_support(self, answer, documents):
+    def check_support(self, answer, documents, question=""):
 
         # Documents bata context banayeko
 
@@ -316,12 +323,25 @@ class SelfRAG:
 
         # Answer context bata supported cha ki chaina check gareko
 
-        result = self.support_chain.invoke({
-            "context": context,
-            "answer": answer
-        })
+        return self.check_support_context(
+            answer,
+            context,
+            question=question,
+        )
 
-        return _normalize_yes_no(result)
+    def check_support_context(self, answer, context, question=""):
+        """Check an answer against the exact generation context and question."""
+        result = self.support_chain.invoke({
+            "question": question,
+            "context": context,
+            "answer": answer,
+        })
+        normalized = str(result).strip().upper()
+        if normalized == "YES":
+            return "YES"
+        if normalized == "NO":
+            return "NO"
+        return "UNKNOWN"
 
 
 
@@ -462,7 +482,8 @@ class SelfRAG:
 
             support = self.check_support(
                 answer,
-                relevant_documents
+                relevant_documents,
+                question=current_question,
             )
 
             print(
