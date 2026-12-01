@@ -70,6 +70,16 @@ class RAGConfig:
     enable_self_rag: bool = True
     enable_long_context: bool = True
     enable_evaluation: bool = True
+    enable_rag_fusion: bool = False
+    enable_decomposition: bool = False
+    enable_step_back: bool = False
+    enable_hyde: bool = False
+    enable_query_structuring: bool = False
+    enable_colbert: bool = False
+    chroma_persist_directory: str = "chroma_db"
+    chroma_collection_name: str = "rag_collection"
+    enable_direct_answer: bool = False
+    use_persistent_chroma: bool = False
 
     @classmethod
     def from_env(cls) -> "RAGConfig":
@@ -100,4 +110,14 @@ class RAGConfig:
                 "ENABLE_LONG_CONTEXT", defaults.enable_long_context
             ),
             enable_evaluation=_env_bool("ENABLE_EVALUATION", defaults.enable_evaluation),
+            enable_rag_fusion=_env_bool("ENABLE_RAG_FUSION", defaults.enable_rag_fusion),
+            enable_decomposition=_env_bool("ENABLE_DECOMPOSITION", defaults.enable_decomposition),
+            enable_step_back=_env_bool("ENABLE_STEP_BACK", defaults.enable_step_back),
+            enable_hyde=_env_bool("ENABLE_HYDE", defaults.enable_hyde),
+            enable_query_structuring=_env_bool("ENABLE_QUERY_STRUCTURING", defaults.enable_query_structuring),
+            enable_colbert=_env_bool("ENABLE_COLBERT", defaults.enable_colbert),
+            chroma_persist_directory=_env_str("CHROMA_PERSIST_DIRECTORY", defaults.chroma_persist_directory),
+            chroma_collection_name=_env_str("CHROMA_COLLECTION_NAME", defaults.chroma_collection_name),
+            enable_direct_answer=_env_bool("ENABLE_DIRECT_ANSWER", defaults.enable_direct_answer),
+            use_persistent_chroma=_env_bool("USE_PERSISTENT_CHROMA", defaults.use_persistent_chroma),
         )
