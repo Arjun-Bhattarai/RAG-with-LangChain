@@ -1,9 +1,11 @@
+import json
 from typing import Any, List, Optional
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
 from langchain_ollama import ChatOllama
+from src.utils.sources import classify_source
 
 
 def format_docs(docs: List[Document]) -> str:
@@ -21,9 +23,48 @@ def format_docs(docs: List[Document]) -> str:
     return "\n\n".join(parts)
 
 
+def format_evidence_docs(docs: List[Document]) -> str:
+    """Format evidence as source-labeled blocks for the integrated RAG context."""
+    parts = []
+    for doc in docs or []:
+        content = str(getattr(doc, "page_content", "") or "").strip()
+        if not content:
+            continue
+
+        metadata = getattr(doc, "metadata", {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+        source = metadata.get("source")
+        source_name = str(source or "unknown")
+        source_type = classify_source(metadata)
+        source_info = {"source_type": source_type, "source": source_name}
+        for key in ("title", "url"):
+            value = metadata.get(key)
+            if value not in (None, ""):
+                source_info[key] = str(value)
+
+        metadata_line = "[EVIDENCE SOURCE METADATA] " + json.dumps(
+            source_info,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        parts.append(
+            "[EVIDENCE BEGIN]\n"
+            f"{metadata_line}\n"
+            "CONTENT:\n"
+            f"{content}\n"
+            "[EVIDENCE END]"
+        )
+    return "\n\n".join(parts)
+
+
 RAG_PROMPT_TEMPLATE = """You are an assistant for question-answering tasks.
 
-Use the following retrieved context to answer the question.
+Use the following retrieved context to answer the question. Evidence is
+separated into source-labeled blocks.
+
+- Keep each factual claim attributed to the block that supports it.
+- Do not combine facts from different blocks to infer identity or a relationship.
+- If asked what a local marker means, use only the local evidence block for that claim.
 
 If you don't know the answer, just say you don't know.
 
