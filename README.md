@@ -195,26 +195,16 @@ The final grounded response is returned to the user through the Arjunx interface
 
 # 🧪 Validation
 
-The integrated pipeline has been validated across its major components.
+The repository includes architecture tests, mocked end-to-end tests, and a live diagnostic script. Automated tests do not establish that external providers or local services are reachable in every environment.
 
-| Component            | Status |
-| -------------------- | :----: |
-| Multi-Query          |    ✅   |
-| Local Retrieval      |    ✅   |
-| Web Retrieval        |    ✅   |
-| Hybrid Retrieval     |    ✅   |
-| Reranking            |    ✅   |
-| Freshness Scoring    |    ✅   |
-| CRAG                 |    ✅   |
-| Self-RAG             |    ✅   |
-| Long Context         |    ✅   |
-| Complete Pipeline    |    ✅   |
-| Failure Handling     |    ✅   |
-| Ollama Generation    |    ✅   |
-| FastAPI Integration  |    ✅   |
-| Arjunx Web Interface |    ✅   |
-
-The repository includes architecture tests, end-to-end tests, and diagnostic validation.
+| Component | Validation |
+| --------- | ---------- |
+| Automated suite | Run with `pytest -q`; covers mocked and deterministic pipeline behavior. |
+| Local RAG | Requires Ollama and a configured Chroma collection for live validation. |
+| Tavily and Wikipedia | Require provider access, credentials where applicable, and outbound network access. |
+| Hybrid retrieval | Mocked regression tests cover source merging; live web retrieval must be checked in the deployment environment. |
+| Advanced features | Feature-specific tests cover selected paths; not every optional feature is exercised live by the default suite. |
+| FastAPI and frontend | API tests cover request handling; browser-to-API behavior requires a separate browser test. |
 
 ---
 
