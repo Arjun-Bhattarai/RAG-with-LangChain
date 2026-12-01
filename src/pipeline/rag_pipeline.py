@@ -552,6 +552,29 @@ Decision:
             for keyword in personal_keywords
         )
 
+    @staticmethod
+    def is_smalltalk_query(query: str) -> bool:
+        """Recognize standalone greetings without swallowing factual questions."""
+        normalized = query.lower().replace("'", "").replace("’", "")
+        normalized = re.sub(r"[^a-z0-9\s]", " ", normalized)
+        normalized = " ".join(normalized.split())
+        return normalized in {
+            "hello",
+            "hello how are you doing",
+            "hi",
+            "hey",
+            "hey there",
+            "hello there",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "how are you",
+            "how are you doing",
+            "how is it going",
+            "hows it going",
+            "whats up",
+        }
+
     # 
     # PERSONAL WEBSITE RETRIEVAL
     # ========================================================
@@ -1388,26 +1411,32 @@ Decision:
                 "External retrieval required."
             )
 
+        elif smalltalk_query:
+
+            answerability = "ANSWERABLE"
+
+            print(
+                "Standalone small talk detected; using direct Ollama response."
+            )
+
         else:
 
-        answerability = (
-            self.check_answerability(
-                query
+            answerability = (
+                self.check_answerability(
+                    query
+                )
             )
-        )
 
             print(
                 f"Ollama decision: {answerability}"
             )
 
-        # STEP 2 — DIRECT OLLAMA
+        # STEP 3 — DIRECT OLLAMA
+
+        if smalltalk_query or answerability == "ANSWERABLE":
 
             print(
                 "\nAnswered directly by Ollama."
-            )
-
-            print(
-                "Answered directly by Ollama."
             )
 
             try:
