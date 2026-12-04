@@ -212,8 +212,8 @@ class TestLocalRetrieval:
 # Phase 4 — WEB retrieval
 
 class TestWebRetrieval:
-    def test_provider_failures_are_preserved_for_hybrid_results(self):
-        pipeline = _build_pipeline(route=WEB, web_docs=[])
+    def test_provider_failures_are_preserved_for_web_fallback_results(self):
+        pipeline = _build_pipeline(route=WEB, local_docs=[], web_docs=[])
         errors = [
             {"provider": "Tavily", "type": "ConnectionError", "status": None},
             {"provider": "Wikipedia", "type": "ConnectionError", "status": None},
@@ -222,9 +222,30 @@ class TestWebRetrieval:
 
         result = pipeline.run("recent retrieval news", evaluate=False, route=WEB)
 
+        assert result["route"] == WEB
         assert result["provider_errors"] == errors
         assert result["retrieved_documents"] == []
-        assert result["answer"].startswith("NOT_ANSWERABLE:")
+        assert result["answer"] == (
+            "The information is not available in the retrieved evidence."
+        )
+
+    def test_web_fallback_returns_a_complete_pipeline_result(self):
+        pipeline = _build_pipeline(
+            route=WEB,
+            local_docs=[],
+            web_docs=WEB_DOCS,
+        )
+
+        result = pipeline.run(
+            "What are the latest developments in retrieval augmented generation?",
+            evaluate=False,
+            route=WEB,
+        )
+
+        assert result["route"] == WEB
+        assert result["provider_errors"] == []
+        assert result["retrieved_documents"]
+        assert result["answer"]
 
     def test_web_route_returns_web_docs(self):
         pipeline = _build_pipeline(route=WEB)
