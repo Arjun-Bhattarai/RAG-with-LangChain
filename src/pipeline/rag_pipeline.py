@@ -1594,7 +1594,7 @@ Decision:
 
         # STEP 8 — WEB FALLBACK
 
-        used_web = False
+        web_attempted = False
 
         if evaluation.requires_more_retrieval:
 
@@ -1606,6 +1606,7 @@ Decision:
                 "Falling back to external retrieval..."
             )
 
+            web_attempted = True
             web_documents = (
                 self.retrieve_web_fallback(
                     query,
@@ -1621,10 +1622,6 @@ Decision:
                 f"Web documents retrieved: "
                 f"{len(web_documents)}"
             )
-
-            if web_documents:
-
-                used_web = True
 
             # COMBINE LOCAL + WEB
 
@@ -1716,6 +1713,16 @@ Decision:
                 context,
             )
 
+        provider_errors = list(
+            getattr(self, "_last_provider_errors", [])
+        )
+        if web_attempted and local_documents:
+            actual_route = HYBRID
+        elif web_attempted:
+            actual_route = WEB
+        else:
+            actual_route = LOCAL
+
         # STEP 15 — FINAL RESULT
 
         return {
@@ -1726,18 +1733,18 @@ Decision:
 
             "decision": answerability,
 
-            "mode": (
-                "web_fallback_rag"
-                if used_web
-                else "local_rag"
-            ),
+            "mode": {
+                LOCAL: "local_rag",
+                WEB: "web_rag",
+                HYBRID: "hybrid_rag",
+            }[actual_route],
 
             "queries": queries,
 
             "answer": answer,
 
             # Always expose your website to the API/frontend.
-            "website": self.personal_website_url,
+            "website": getattr(self, "personal_website_url", ""),
 
             "website_url": getattr(self, "personal_website_url", ""),
 
