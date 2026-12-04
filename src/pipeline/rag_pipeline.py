@@ -17,6 +17,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+
+def _identifier_tokens(text: str) -> set[str]:
+    """Return identifier-like tokens that compression must preserve."""
+    tokens = re.findall(r"\b[a-z0-9]+(?:[-_][a-z0-9]+)*\b", text, re.IGNORECASE)
+    return {
+        token.lower()
+        for token in tokens
+        if any(character.isdigit() for character in token)
+        or "-" in token
+        or "_" in token
+    }
+
+
 load_dotenv(PROJECT_ROOT / ".env")
 
 
