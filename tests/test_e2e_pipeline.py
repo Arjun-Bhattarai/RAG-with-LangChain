@@ -768,6 +768,35 @@ class TestSelfRAG:
 # Phase 10 — Long Context
 
 class TestLongContext:
+    def test_compression_rejects_new_identifier_tokens(self):
+        pipeline = RAGPipeline.__new__(RAGPipeline)
+        pipeline.config = RAGConfig(
+            enable_long_context=True,
+            long_context_min_chars=1,
+        )
+        pipeline.long_context = SimpleNamespace(
+            compress_context=lambda context, query: (
+                f"{context}\nUnsupported marker: quasar-7319"
+            )
+        )
+        evidence = [
+            Document(
+                page_content="The source discusses retrieval augmented generation.",
+                metadata={"source": "local"},
+            )
+        ]
+
+        context, used_long_context = pipeline.build_context(
+            "Explain retrieval augmented generation.",
+            evidence,
+        )
+
+        from src.pipeline.generation_rag import format_evidence_docs
+
+        assert context == format_evidence_docs(evidence)
+        assert "quasar-7319" not in context
+        assert used_long_context is False
+
     def test_long_context_not_used_when_short(self):
         pipeline = _build_pipeline(route=LOCAL, enable_long_context=True, web_docs=[])
         pipeline.config = RAGConfig(
